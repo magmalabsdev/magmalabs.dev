@@ -2627,6 +2627,23 @@
     return { type: "text", title, figures };
   }
 
+  // Lego-grid placement for a card: x/w in sixths of the post column, y/h in body
+  // text lines. Overlap and empty cells are allowed, so nothing here checks for
+  // collisions — it only clamps the shape onto the grid.
+  const BLOG_TILE_COLUMNS = 6;
+  function normalizeBlogCardTile(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    const int = (value, fallback) => {
+      const n = Math.round(Number(value));
+      return Number.isFinite(n) ? n : fallback;
+    };
+    const w = Math.min(BLOG_TILE_COLUMNS, Math.max(1, int(raw.w, BLOG_TILE_COLUMNS)));
+    const x = Math.min(BLOG_TILE_COLUMNS - w, Math.max(0, int(raw.x, 0)));
+    const y = Math.max(0, int(raw.y, 0));
+    const h = Math.max(1, int(raw.h, 1));
+    return { x, y, w, h };
+  }
+
   function normalizeBlogCard(raw) {
     if (!raw || typeof raw !== "object") return null;
 
@@ -2900,7 +2917,10 @@
 
         const cardType = normalizeBlogCardType(block.type);
         if (cardType) {
-          addCard(normalizeBlogCard(block));
+          const card = normalizeBlogCard(block);
+          const tile = normalizeBlogCardTile(block.tile);
+          if (card && tile) card.tile = tile;
+          addCard(card);
           return;
         }
 
@@ -3963,14 +3983,11 @@
       link.target = "_blank";
       link.rel = "noopener";
 
-      const site = document.createElement("div");
-      site.className = "blog-link-site";
-      site.textContent = figure.site || getBlogUrlHost(figure.url);
-      link.appendChild(site);
-
+      // Compact: just a heading (the label, or the URL when none is set) and an
+      // optional one-line description.
       const title = document.createElement("h3");
-      title.className = "post-content-figure-title";
-      title.textContent = figure.label;
+      title.className = "post-content-figure-title blog-link-title";
+      title.textContent = figure.label || figure.url;
       link.appendChild(title);
 
       if (figure.description) {
@@ -3979,11 +3996,6 @@
         description.textContent = figure.description;
         link.appendChild(description);
       }
-
-      const url = document.createElement("div");
-      url.className = "blog-link-url";
-      url.textContent = figure.url;
-      link.appendChild(url);
 
       wrap.appendChild(link);
     });
@@ -4206,8 +4218,14 @@
   function createBlogCard(card) {
     const section = document.createElement("section");
     section.className = `post-content-card post-content-card--${card.type}`;
+    // A headingless image is just the picture: in the tiled grid the box drops
+    // its frame and the image fills the tile edge to edge.
+    if (card.type === "image" && !cleanText(card.title)) {
+      section.classList.add("post-content-card--bare");
+    }
 
-    const heading = createBlogCardHeading(card.title);
+    // Link embeds carry their own heading per link, so no card heading.
+    const heading = card.type === "link-embed" ? null : createBlogCardHeading(card.title);
     if (heading) section.appendChild(heading);
 
     let body = null;
@@ -4251,6 +4269,70 @@
     return section;
   }
 
+  // ── Lego-grid tiles ──────────────────────────────────────────────────────
+  // A post opts into the tiled grid as soon as any card carries a `tile`. Cards
+  // without one (hand-edited JSON) are stacked full-width under the lowest tile.
+  const BLOG_TILE_DEFAULT_HEIGHT = 12;
+
+  function resolveBlogCardTiles(cards) {
+    if (!cards.some((card) => card && card.tile)) return null;
+    let bottom = cards.reduce(
+      (max, card) => (card && card.tile ? Math.max(max, card.tile.y + card.tile.h) : max),
+      0
+    );
+    return cards.map((card) => {
+      if (card && card.tile) return card.tile;
+      const tile = { x: 0, y: bottom, w: BLOG_TILE_COLUMNS, h: BLOG_TILE_DEFAULT_HEIGHT };
+      bottom += tile.h;
+      return tile;
+    });
+  }
+
+  function applyBlogTilePlacement(el, tile, z) {
+    el.style.gridColumn = `${tile.x + 1} / span ${tile.w}`;
+    el.style.gridRow = `${tile.y + 1} / span ${tile.h}`;
+    // Later cards in the array draw on top where tiles overlap.
+    if (z) el.style.zIndex = String(z);
+  }
+
+  // Indices in reading order (top-to-bottom, then left-to-right). The DOM follows
+  // this so screen readers and the phone-width stack read naturally, while z-index
+  // keeps the array order for overlaps.
+  function blogTileReadingOrder(tiles) {
+    return tiles
+      .map((tile, index) => index)
+      .sort((a, b) => tiles[a].y - tiles[b].y || tiles[a].x - tiles[b].x || a - b);
+  }
+
+  function markBlogTileOverflow(grid) {
+    if (!grid) return;
+    grid.querySelectorAll(".post-content-card").forEach((card) => {
+      const overflowing = card.scrollHeight > card.clientHeight + 1;
+      card.classList.toggle("is-overflowing", overflowing);
+      const block = card.closest(".bb-block");
+      if (block) block.classList.toggle("is-overflowing", overflowing);
+    });
+    if (typeof grid.onBlogTileOverflow === "function") grid.onBlogTileOverflow();
+  }
+
+  // Content height changes with fonts, images and column width, so re-check on
+  // each of those rather than once.
+  function watchBlogTileOverflow(grid) {
+    if (!grid) return;
+    let frame = 0;
+    const schedule = () => {
+      if (frame) return;
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        if (grid.isConnected) markBlogTileOverflow(grid);
+      });
+    };
+    schedule();
+    if (document.fonts && document.fonts.ready) document.fonts.ready.then(schedule);
+    grid.addEventListener("load", schedule, true);
+    if (typeof ResizeObserver === "function") new ResizeObserver(schedule).observe(grid);
+  }
+
   function createBlogContent(post) {
     const cards = Array.isArray(post.content?.cards) ? post.content.cards : [];
     if (!cards.length) return null;
@@ -4258,9 +4340,21 @@
     const wrap = document.createElement("div");
     wrap.className = "post-content-grid";
 
-    cards.forEach((card) => {
-      wrap.appendChild(createBlogCard(card));
+    const tiles = resolveBlogCardTiles(cards);
+    if (!tiles) {
+      cards.forEach((card) => {
+        wrap.appendChild(createBlogCard(card));
+      });
+      return wrap;
+    }
+
+    wrap.classList.add("post-content-grid--tiled");
+    blogTileReadingOrder(tiles).forEach((index) => {
+      const section = createBlogCard(cards[index]);
+      applyBlogTilePlacement(section, tiles[index], index + 1);
+      wrap.appendChild(section);
     });
+    watchBlogTileOverflow(wrap);
 
     return wrap;
   }
@@ -4976,10 +5070,14 @@
   }
 
   function createBlogBuilderLinkFigure(raw = null) {
+    const url = cleanText(raw?.url);
+    const label = cleanText(raw?.label);
     return {
       key: createBlogBuilderId("figure"),
-      url: cleanText(raw?.url),
-      label: cleanText(raw?.label),
+      url,
+      // Normalization fills a missing label with the URL; keep it empty here so
+      // the heading keeps tracking the URL instead of freezing a copy of it.
+      label: label === url || label === normalizeUrl(url) ? "" : label,
       description: cleanText(raw?.description),
       site: cleanText(raw?.site)
     };
@@ -5071,6 +5169,8 @@
   function cloneBlogBuilderCard(card) {
     const cloned = JSON.parse(JSON.stringify(card));
     cloned.key = createBlogBuilderId("card");
+    // Drop the copy directly under the original rather than exactly on top of it.
+    if (cloned.tile) cloned.tile.y += cloned.tile.h;
     cloned.figures = Array.isArray(cloned.figures)
       ? cloned.figures.map((figure) => ({
           ...figure,
@@ -5236,7 +5336,11 @@
         ? raw.citations.map((citation) => createBlogBuilderCitation(citation))
         : [],
       content: (normalized.content?.cards || [])
-        .map((card) => createBlogBuilderCardFromNormalized(card))
+        .map((card) => {
+          const builderCard = createBlogBuilderCardFromNormalized(card);
+          if (builderCard && card.tile) builderCard.tile = { ...card.tile };
+          return builderCard;
+        })
         .filter(Boolean)
     };
   }
@@ -5876,10 +5980,8 @@
     const serialized = { url: url || "#" };
     const title = cleanText(figure?.label);
     const description = cleanText(figure?.description);
-    const site = cleanText(figure?.site);
-    if (title) serialized.label = title;
+    if (title && title !== url) serialized.label = title;
     if (description) serialized.description = description;
-    if (site) serialized.site = site;
     return serialized;
   }
 
@@ -5973,7 +6075,10 @@
     const title = cleanText(card?.title);
     // Key insertion order is load-bearing: it decides the shape of the exported JSON.
     const base = { type: card.type };
-    if (title) base.title = title;
+    // Link embeds have no card heading (each link is its own heading).
+    if (title && card.type !== "link-embed") base.title = title;
+    const tile = normalizeBlogCardTile(card?.tile);
+    if (tile) base.tile = tile;
     if (card.type === "image") {
       base.layout = cleanText(card.layout || "single") || "single";
     }
@@ -6382,23 +6487,33 @@
 
         if (!cleanText(figure.src)) el.classList.add("bb-image-empty");
 
+        // Like the card heading: an empty caption title or caption gets no
+        // placeholder, so the figure ends at the image. Both are added back from
+        // the block's details (⋯) popover, and clearing one inline removes it.
+        const hasTitle = Boolean(cleanText(figure.title));
+        const hasCaption = Boolean(cleanText(figure.caption));
+        if (!hasTitle && !hasCaption) return;
+
         const caption = bbEnsureNode(
           el,
           ":scope > figcaption.post-media-caption",
           "figcaption",
           "post-media-caption"
         );
-        const title = bbEnsureNode(caption, ":scope > strong", "strong", "", "prepend");
-        const text = bbEnsureNode(caption, ":scope > span", "span", "");
-
-        bbMakeEditable(title, `f.${n}.title`, card, {
-          singleLine: true,
-          placeholder: "Image title"
-        });
-        bbMakeEditable(text, `f.${n}.caption`, card, {
-          singleLine: true,
-          placeholder: "Caption"
-        });
+        if (hasTitle) {
+          const title = bbEnsureNode(caption, ":scope > strong", "strong", "", "prepend");
+          bbMakeEditable(title, `f.${n}.title`, card, {
+            singleLine: true,
+            placeholder: "Image title"
+          });
+        }
+        if (hasCaption) {
+          const text = bbEnsureNode(caption, ":scope > span", "span", "");
+          bbMakeEditable(text, `f.${n}.caption`, card, {
+            singleLine: true,
+            placeholder: "Caption"
+          });
+        }
       });
     },
 
@@ -6502,22 +6617,21 @@
         const el = links[n];
         if (!el) return;
 
-        // Intro order here is site -> title -> description -> url, so the generic
-        // intro helper (which prepends) would put the title in the wrong place.
-        const site = el.querySelector(":scope > .blog-link-site");
+        // Heading falls back to the URL, so an unset one shows the URL as its
+        // placeholder. The description only appears once it has text; it is
+        // added from the details (⋯) popover, where the URL is edited too.
         const title = el.querySelector(":scope > .post-content-figure-title");
-        const description = bbEnsureNode(
-          el,
-          ":scope > .post-content-figure-description",
-          "p",
-          "post-content-figure-description",
-          title || undefined
-        );
+        // The renderer printed the URL there; swap it for the placeholder.
+        if (title && !cleanText(figure.label)) title.textContent = "";
+        bbMakeEditable(title, `f.${n}.label`, card, {
+          singleLine: true,
+          placeholder: cleanText(figure.url) || "Link heading"
+        });
 
-        bbMakeEditable(site, `f.${n}.site`, card, { singleLine: true, placeholder: "Source" });
-        bbMakeEditable(title, `f.${n}.label`, card, { singleLine: true, placeholder: "Link title" });
-        bbMakeEditable(description, `f.${n}.description`, card, { placeholder: "Description" });
-        // .blog-link-url stays read-only; the URL is edited in the popover.
+        if (cleanText(figure.description)) {
+          const description = el.querySelector(":scope > .post-content-figure-description");
+          bbMakeEditable(description, `f.${n}.description`, card, { placeholder: "Description" });
+        }
       });
     },
 
@@ -6585,6 +6699,14 @@
   function annotateBlogBuilderBlock(section, card) {
     if (!section || !card) return;
 
+    // Headingless images stay bare on the canvas too; the heading is added back
+    // from the block's details (⋯) popover.
+    if ((card.type === "image" && !cleanText(card.title)) || card.type === "link-embed") {
+      const annotateOnly = BB_ANNOTATORS[card.type];
+      if (annotateOnly) annotateOnly(section, card);
+      return;
+    }
+
     const heading = bbEnsureNode(
       section,
       ":scope > .post-content-card-title",
@@ -6639,9 +6761,13 @@
     const handle = document.createElement("span");
     handle.className = "bb-block-handle";
     handle.setAttribute("data-bb-action", "drag");
-    handle.setAttribute("draggable", "true");
-    handle.title = "Drag to reorder";
-    handle.setAttribute("aria-hidden", "true");
+    handle.setAttribute("tabindex", "0");
+    handle.setAttribute("role", "button");
+    handle.setAttribute(
+      "aria-label",
+      "Move tile. Arrow keys move it one cell, Shift+arrow resizes it."
+    );
+    handle.title = "Drag to move · arrows move · Shift+arrows resize";
     handle.textContent = "⠿";
     bar.appendChild(handle);
 
@@ -6667,9 +6793,12 @@
     bar.appendChild(
       createBlogBuilderBlockButton("add-figure", "+", getBlogBuilderAddFigureLabel(card.type))
     );
-    bar.appendChild(createBlogBuilderBlockButton("move-up", "↑", "Move up", index === 0));
+    // Array order is stacking order where tiles overlap.
     bar.appendChild(
-      createBlogBuilderBlockButton("move-down", "↓", "Move down", index === total - 1)
+      createBlogBuilderBlockButton("move-up", "⤓", "Send backward", index === 0)
+    );
+    bar.appendChild(
+      createBlogBuilderBlockButton("move-down", "⤒", "Bring forward", index === total - 1)
     );
     bar.appendChild(createBlogBuilderBlockButton("fields", "⋯", "Edit fields"));
     bar.appendChild(createBlogBuilderBlockButton("duplicate", "⧉", "Duplicate block"));
@@ -6701,7 +6830,7 @@
     return rail;
   }
 
-  function createBlogBuilderPicker(index) {
+  function createBlogBuilderPicker(index, tile = null) {
     const picker = document.createElement("div");
     picker.className = "bb-picker";
     picker.setAttribute("data-bb-action", "picker");
@@ -6716,12 +6845,105 @@
       button.setAttribute("data-bb-action", "pick");
       button.setAttribute("data-bb-type", type);
       button.setAttribute("data-bb-index", String(index));
+      if (tile) button.setAttribute("data-bb-tile", [tile.x, tile.y, tile.w, tile.h].join(","));
       button.textContent = getBlogBuilderCardTypeLabel(type);
       grid.appendChild(button);
     });
 
     picker.appendChild(grid);
     return picker;
+  }
+
+  // Resize handles plus a live "w/6 × h lines" readout for one tile.
+  function createBlogBuilderTileChrome(block, tile) {
+    // Corner grip: same data-bb-action as the toolbar handle, so the move and
+    // keyboard handlers pick it up unchanged.
+    const grip = document.createElement("span");
+    grip.className = "bb-tile-grip";
+    grip.setAttribute("data-bb-action", "drag");
+    grip.setAttribute("tabindex", "-1");
+    grip.setAttribute("aria-hidden", "true");
+    grip.title = "Drag to move";
+    grip.textContent = "⠿";
+    block.appendChild(grip);
+
+    ["e", "s", "se"].forEach((edge) => {
+      const handle = document.createElement("span");
+      handle.className = `bb-tile-resize bb-tile-resize--${edge}`;
+      handle.setAttribute("data-bb-action", "resize");
+      handle.setAttribute("data-bb-edge", edge);
+      handle.setAttribute("aria-hidden", "true");
+      handle.title = edge === "e" ? "Drag to resize width" : edge === "s" ? "Drag to resize height" : "Drag to resize";
+      block.appendChild(handle);
+    });
+
+    const size = document.createElement("span");
+    size.className = "bb-tile-size";
+    size.setAttribute("data-bb-action", "toolbar");
+    size.setAttribute("aria-hidden", "true");
+    size.textContent = formatBlogBuilderTileSize(tile);
+    block.appendChild(size);
+  }
+
+  function formatBlogBuilderTileSize(tile) {
+    return `${tile.w}/${BLOG_TILE_COLUMNS} × ${tile.h} line${tile.h === 1 ? "" : "s"}`;
+  }
+
+  // Rows left empty under the content so tiles can be dragged below it.
+  const BLOG_BUILDER_TILE_SPARE_ROWS = 8;
+
+  // Split the empty cells of the first `rows` grid rows into rectangles: each
+  // starts at the first free cell (top-to-bottom, left-to-right), grows right as
+  // far as the run of free cells goes, then down while that whole span stays free.
+  function findBlogTileGaps(tiles, rows) {
+    const taken = Array.from({ length: rows }, () => new Array(BLOG_TILE_COLUMNS).fill(false));
+    tiles.forEach((tile) => {
+      for (let y = tile.y; y < Math.min(rows, tile.y + tile.h); y += 1) {
+        for (let x = tile.x; x < tile.x + tile.w; x += 1) taken[y][x] = true;
+      }
+    });
+
+    const gaps = [];
+    for (let y = 0; y < rows; y += 1) {
+      for (let x = 0; x < BLOG_TILE_COLUMNS; x += 1) {
+        if (taken[y][x]) continue;
+        let w = 1;
+        while (x + w < BLOG_TILE_COLUMNS && !taken[y][x + w]) w += 1;
+        let h = 1;
+        while (y + h < rows && taken[y + h].slice(x, x + w).every((cell) => !cell)) h += 1;
+        for (let yy = y; yy < y + h; yy += 1) {
+          for (let xx = x; xx < x + w; xx += 1) taken[yy][xx] = true;
+        }
+        gaps.push({ x, y, w, h });
+      }
+    }
+    return gaps;
+  }
+
+  function createBlogBuilderGap(tile) {
+    const gap = document.createElement("div");
+    gap.className = "bb-gap";
+    if (tile.x === 0) gap.classList.add("bb-gap--left");
+    if (tile.x + tile.w === BLOG_TILE_COLUMNS) gap.classList.add("bb-gap--right");
+    gap.setAttribute("data-bb-action", "gap");
+    gap.setAttribute("data-bb-tile", [tile.x, tile.y, tile.w, tile.h].join(","));
+    gap.setAttribute("role", "button");
+    gap.setAttribute("tabindex", "0");
+    gap.setAttribute("aria-label", `Add a block here (${formatBlogBuilderTileSize(tile)})`);
+    gap.title = `Add a block here · ${formatBlogBuilderTileSize(tile)}`;
+    applyBlogTilePlacement(gap, tile);
+
+    const plus = document.createElement("span");
+    plus.className = "bb-gap-plus";
+    plus.setAttribute("aria-hidden", "true");
+    plus.textContent = "+";
+    gap.appendChild(plus);
+    return gap;
+  }
+
+  function parseBlogBuilderTileAttr(value) {
+    const [x, y, w, h] = String(value || "").split(",").map(Number);
+    return normalizeBlogCardTile({ x, y, w, h });
   }
 
   function renderBlogBuilderCanvas(container, postState, post) {
@@ -6743,10 +6965,21 @@
     const thumbnail = createBlogThumbnail(post);
     if (thumbnail) article.appendChild(thumbnail);
 
-    const grid = document.createElement("div");
-    grid.className = "post-content-grid bb-blocks";
+    const overflowNote = document.createElement("p");
+    overflowNote.className = "fineprint bb-overflow-note";
+    overflowNote.hidden = true;
+    article.appendChild(overflowNote);
 
     const cards = postState.content || [];
+    // Cards without a tile yet render in the plain stack for one pass so the
+    // builder can measure them (see assignMissingTiles in initBlogBuilder).
+    const tiled = cards.length > 0 && cards.every((card) => card.tile);
+
+    const grid = document.createElement("div");
+    grid.className = tiled
+      ? "post-content-grid post-content-grid--tiled bb-blocks"
+      : "post-content-grid bb-blocks";
+
     if (!cards.length) {
       const empty = document.createElement("p");
       empty.className = "fineprint bb-canvas-empty";
@@ -6754,9 +6987,12 @@
       grid.appendChild(empty);
     }
 
-    cards.forEach((builderCard, index) => {
-      grid.appendChild(createBlogBuilderInserter(index));
+    const order = tiled
+      ? blogTileReadingOrder(cards.map((card) => card.tile))
+      : cards.map((card, index) => index);
 
+    order.forEach((index) => {
+      const builderCard = cards[index];
       const block = document.createElement("div");
       block.className = `bb-block bb-block--${builderCard.type}`;
       block.setAttribute("data-bb-card-key", builderCard.key || "");
@@ -6778,13 +7014,39 @@
         block.appendChild(note);
       }
 
+      if (tiled) {
+        applyBlogTilePlacement(block, builderCard.tile, index + 1);
+        createBlogBuilderTileChrome(block, builderCard.tile);
+      }
+
       grid.appendChild(block);
     });
 
-    // Trailing rail so a block can be appended at the end.
-    grid.appendChild(createBlogBuilderInserter(cards.length));
+    if (tiled) {
+      const bottom = cards.reduce((max, card) => Math.max(max, card.tile.y + card.tile.h), 0);
+      // Every empty cell, including the spare rows under the content, becomes a
+      // clickable gap that inserts a block sized to fill it.
+      findBlogTileGaps(
+        cards.map((card) => card.tile),
+        bottom + BLOG_BUILDER_TILE_SPARE_ROWS
+      ).forEach((gap) => grid.appendChild(createBlogBuilderGap(gap)));
+
+      grid.onBlogTileOverflow = () => {
+        const count = grid.querySelectorAll(".bb-block.is-overflowing").length;
+        overflowNote.hidden = !count;
+        overflowNote.textContent = count
+          ? `${count} tile${count === 1 ? " is" : "s are"} clipped. Drag the bottom edge to make ${
+              count === 1 ? "it" : "them"
+            } taller.`
+          : "";
+      };
+    }
 
     article.appendChild(grid);
+
+    // Tiled canvases add blocks through their gaps; the rail is only for an
+    // empty post.
+    if (!tiled) article.appendChild(createBlogBuilderInserter(cards.length));
 
     const citations = createBlogCitations(post);
     if (citations) article.appendChild(citations);
@@ -6793,6 +7055,7 @@
     if (footer) article.appendChild(footer);
 
     container.appendChild(article);
+    if (tiled) watchBlogTileOverflow(grid);
   }
 
   async function loadRawBlogPostsForBuilder() {
@@ -7723,9 +7986,9 @@
         );
         row.appendChild(
           createBlogBuilderInputField({
-            label: "Label",
+            label: "Heading",
             value: figure.label,
-            placeholder: "Site name",
+            placeholder: "Defaults to the URL",
             onInput: (value) => {
               figure.label = value;
               updateDerived();
@@ -7736,22 +7999,11 @@
         const rowTwo = document.createElement("div");
         rowTwo.className = "form-row";
         rowTwo.appendChild(
-          createBlogBuilderInputField({
-            label: "Site label",
-            value: figure.site,
-            placeholder: "Community",
-            onInput: (value) => {
-              figure.site = value;
-              updateDerived();
-            }
-          })
-        );
-        rowTwo.appendChild(
           createBlogBuilderTextareaField({
             label: "Description",
             value: figure.description,
-            rows: 3,
-            placeholder: "Short explanation",
+            rows: 2,
+            placeholder: "Optional one-liner",
             onInput: (value) => {
               figure.description = value;
               updateDerived();
@@ -8480,7 +8732,7 @@
     function closePickers() {
       refs.preview.querySelectorAll(".bb-picker").forEach((el) => el.remove());
       refs.preview
-        .querySelectorAll(".bb-inserter.is-open")
+        .querySelectorAll(".bb-inserter.is-open, .bb-gap.is-open")
         .forEach((el) => el.classList.remove("is-open"));
     }
 
@@ -8528,6 +8780,18 @@
 
       if (card.type === "image") {
         body.appendChild(
+          createBlogBuilderInputField({
+            label: "Heading",
+            value: card.title || "",
+            placeholder: "None (image fills the tile)",
+            hint: "Leave empty to show just the image.",
+            onInput: (value) => {
+              card.title = value;
+              updateDerived();
+            }
+          })
+        );
+        body.appendChild(
           createBlogBuilderSelectField({
             label: "Layout",
             value: card.layout,
@@ -8557,8 +8821,9 @@
       anchor.classList.add("is-active");
     }
 
-    function insertCard(type, index) {
+    function insertCard(type, index, tile = null) {
       const card = createBlogBuilderCard(type);
+      if (tile) card.tile = tile;
       const at = Math.max(0, Math.min(index, state.post.content.length));
       state.post.content.splice(at, 0, card);
       updateExport();
@@ -8574,7 +8839,14 @@
       }
 
       const action = actionEl.getAttribute("data-bb-action");
-      if (action === "toolbar" || action === "picker" || action === "drag") return;
+      if (
+        action === "toolbar" ||
+        action === "picker" ||
+        action === "drag" ||
+        action === "resize"
+      ) {
+        return;
+      }
 
       event.preventDefault();
 
@@ -8588,11 +8860,26 @@
         return;
       }
 
+      if (action === "gap") {
+        const alreadyOpen = actionEl.classList.contains("is-open");
+        closePickers();
+        if (alreadyOpen) return;
+        actionEl.classList.add("is-open");
+        actionEl.appendChild(
+          createBlogBuilderPicker(
+            state.post.content.length,
+            parseBlogBuilderTileAttr(actionEl.getAttribute("data-bb-tile"))
+          )
+        );
+        return;
+      }
+
       if (action === "pick") {
         const type = actionEl.getAttribute("data-bb-type");
         const index = Number(actionEl.getAttribute("data-bb-index"));
+        const tile = parseBlogBuilderTileAttr(actionEl.getAttribute("data-bb-tile"));
         closePickers();
-        insertCard(type, index);
+        insertCard(type, index, tile);
         return;
       }
 
@@ -8674,6 +8961,7 @@
 
       const replacement = createBlogBuilderCard(nextType);
       replacement.title = card.title;
+      if (card.tile) replacement.tile = { ...card.tile };
       // Only text<->quote carries content across losslessly; everything else starts
       // clean rather than silently mangling the figures.
       if (card.type === "text" && nextType === "quote") {
@@ -8697,87 +8985,186 @@
       renderCanvas();
     });
 
-    // ── Drag to reorder ──────────────────────────────────────────────────────
+    // ── Tile move / resize ───────────────────────────────────────────────────
+    // Pointer events (not HTML5 drag) so the tile can follow the pointer and snap
+    // to sixths horizontally and body-text lines vertically as it goes.
 
-    let dragKey = "";
+    function getTileMetrics(grid) {
+      const probe = document.createElement("div");
+      probe.style.cssText = "position:absolute;visibility:hidden;height:var(--post-line);width:0";
+      grid.appendChild(probe);
+      const linePx = probe.getBoundingClientRect().height || 24.8;
+      probe.remove();
+      return { colPx: grid.clientWidth / BLOG_TILE_COLUMNS || 1, linePx };
+    }
 
-    refs.preview.addEventListener("dragstart", (event) => {
-      const handle = event.target.closest ? event.target.closest("[data-bb-action='drag']") : null;
+    // `mode` is "move" or a resize edge ("e", "s", "se"); dc/dr are whole cells.
+    function nextTileShape(start, mode, dc, dr) {
+      const tile = { ...start };
+      if (mode === "move") {
+        tile.x = Math.min(BLOG_TILE_COLUMNS - tile.w, Math.max(0, start.x + dc));
+        tile.y = Math.max(0, start.y + dr);
+        return tile;
+      }
+      if (mode.includes("e")) {
+        tile.w = Math.min(BLOG_TILE_COLUMNS - start.x, Math.max(1, start.w + dc));
+      }
+      if (mode.includes("s")) tile.h = Math.max(1, start.h + dr);
+      return tile;
+    }
+
+    function sameTile(a, b) {
+      return a.x === b.x && a.y === b.y && a.w === b.w && a.h === b.h;
+    }
+
+    function previewTile(block, tile) {
+      applyBlogTilePlacement(block, tile);
+      const size = block.querySelector(":scope > .bb-tile-size");
+      if (size) size.textContent = formatBlogBuilderTileSize(tile);
+    }
+
+    function commitTile(card, tile) {
+      if (sameTile(card.tile, tile)) return false;
+      card.tile = tile;
+      updateExport();
+      renderCanvas();
+      return true;
+    }
+
+    let tileDrag = null;
+
+    function endTileDrag(revert) {
+      if (!tileDrag) return;
+      const drag = tileDrag;
+      tileDrag = null;
+      refs.preview.classList.remove("bb-dragging");
+      drag.block.classList.remove("is-tile-active");
+      if (drag.handle.hasPointerCapture && drag.handle.hasPointerCapture(drag.pointerId)) {
+        drag.handle.releasePointerCapture(drag.pointerId);
+      }
+      if (revert || !commitTile(drag.card, drag.next)) previewTile(drag.block, drag.card.tile);
+    }
+
+    refs.preview.addEventListener("pointerdown", (event) => {
+      if (event.button !== 0 || !event.target.closest) return;
+      const handle = event.target.closest(
+        "[data-bb-action='drag'], [data-bb-action='resize']"
+      );
       if (!handle) return;
 
       const block = handle.closest("[data-bb-card-key]");
-      dragKey = block ? block.getAttribute("data-bb-card-key") : "";
-      if (!dragKey) return;
+      const grid = block && block.closest(".post-content-grid--tiled");
+      const card = findBuilderCardByKey(block && block.getAttribute("data-bb-card-key"));
+      if (!grid || !card || !card.tile) return;
 
-      event.dataTransfer.effectAllowed = "move";
-      event.dataTransfer.setData("text/plain", dragKey);
-      event.dataTransfer.setDragImage(block, 12, 12);
-      // Without this Firefox drags the text instead of the block.
+      event.preventDefault();
+      closePickers();
+      closeFieldPopover();
+
+      tileDrag = {
+        pointerId: event.pointerId,
+        handle,
+        block,
+        card,
+        metrics: getTileMetrics(grid),
+        mode:
+          handle.getAttribute("data-bb-action") === "drag"
+            ? "move"
+            : handle.getAttribute("data-bb-edge") || "se",
+        startX: event.clientX,
+        startY: event.clientY,
+        start: { ...card.tile },
+        next: { ...card.tile }
+      };
+      handle.setPointerCapture(event.pointerId);
       refs.preview.classList.add("bb-dragging");
+      block.classList.add("is-tile-active");
     });
 
-    function inserterForPoint(y) {
-      const rails = Array.from(refs.preview.querySelectorAll(".bb-inserter"));
-      let best = null;
-      let bestDistance = Infinity;
+    refs.preview.addEventListener("pointermove", (event) => {
+      if (!tileDrag || event.pointerId !== tileDrag.pointerId) return;
+      const { metrics, start, mode } = tileDrag;
+      const dc = Math.round((event.clientX - tileDrag.startX) / metrics.colPx);
+      const dr = Math.round((event.clientY - tileDrag.startY) / metrics.linePx);
+      const next = nextTileShape(start, mode, dc, dr);
+      if (sameTile(next, tileDrag.next)) return;
+      tileDrag.next = next;
+      previewTile(tileDrag.block, next);
+    });
 
-      rails.forEach((rail) => {
-        const box = rail.getBoundingClientRect();
-        const distance = Math.abs(box.top + box.height / 2 - y);
-        if (distance < bestDistance) {
-          bestDistance = distance;
-          best = rail;
-        }
+    refs.preview.addEventListener("pointerup", (event) => {
+      if (tileDrag && event.pointerId === tileDrag.pointerId) endTileDrag(false);
+    });
+    refs.preview.addEventListener("pointercancel", (event) => {
+      if (tileDrag && event.pointerId === tileDrag.pointerId) endTileDrag(true);
+    });
+
+    // Gaps are divs (they hold the picker's buttons), so give them button keys.
+    refs.preview.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter" && event.key !== " ") return;
+      if (!event.target.classList || !event.target.classList.contains("bb-gap")) return;
+      event.preventDefault();
+      event.target.click();
+    });
+
+    // Keyboard: arrows move the focused tile one cell, Shift+arrows resize it.
+    refs.preview.addEventListener("keydown", (event) => {
+      const handle = event.target.closest ? event.target.closest("[data-bb-action='drag']") : null;
+      if (!handle) return;
+      const step = {
+        ArrowLeft: [-1, 0],
+        ArrowRight: [1, 0],
+        ArrowUp: [0, -1],
+        ArrowDown: [0, 1]
+      }[event.key];
+      if (!step) return;
+
+      const block = handle.closest("[data-bb-card-key]");
+      const card = findBuilderCardByKey(block && block.getAttribute("data-bb-card-key"));
+      if (!card || !card.tile) return;
+      event.preventDefault();
+
+      const next = nextTileShape(card.tile, event.shiftKey ? "se" : "move", step[0], step[1]);
+      if (commitTile(card, next)) {
+        const again = refs.preview.querySelector(
+          `[data-bb-card-key="${card.key}"] [data-bb-action='drag']`
+        );
+        if (again) again.focus();
+      }
+    });
+
+    // Cards without a tile (a post from before tiles, or a newly inserted block)
+    // were just rendered in the plain full-width stack. Measure them there and
+    // stack them under the lowest tile, so the first tiled render looks the same.
+    function assignMissingTiles() {
+      const cards = state.post.content || [];
+      if (!cards.some((card) => !card.tile)) return false;
+
+      const grid = refs.preview.querySelector(".bb-blocks");
+      // Hidden canvas: nothing to measure yet, try again on the next render.
+      if (!grid || !grid.clientWidth) return false;
+
+      const { linePx } = getTileMetrics(grid);
+      let bottom = cards.reduce(
+        (max, card) => (card.tile ? Math.max(max, card.tile.y + card.tile.h) : max),
+        0
+      );
+      cards.forEach((card) => {
+        if (card.tile) return;
+        const block = grid.querySelector(`[data-bb-card-key="${card.key}"]`);
+        const section = block && block.querySelector(".post-content-card");
+        const height = section ? section.getBoundingClientRect().height : linePx * 6;
+        const h = Math.max(1, Math.ceil(height / linePx));
+        card.tile = { x: 0, y: bottom, w: BLOG_TILE_COLUMNS, h };
+        // One empty line between stacked tiles, like the old 18px gap.
+        bottom += h + 1;
       });
-
-      return best;
+      return true;
     }
 
-    refs.preview.addEventListener("dragover", (event) => {
-      if (!dragKey) return;
-      event.preventDefault();
-      event.dataTransfer.dropEffect = "move";
-
-      const rail = inserterForPoint(event.clientY);
-      refs.preview
-        .querySelectorAll(".bb-inserter.is-drop-target")
-        .forEach((el) => el.classList.remove("is-drop-target"));
-      if (rail) rail.classList.add("is-drop-target");
-    });
-
-    function endDrag() {
-      dragKey = "";
-      refs.preview.classList.remove("bb-dragging");
-      refs.preview
-        .querySelectorAll(".bb-inserter.is-drop-target")
-        .forEach((el) => el.classList.remove("is-drop-target"));
-    }
-
-    refs.preview.addEventListener("drop", (event) => {
-      if (!dragKey) return;
-      event.preventDefault();
-
-      const rail = inserterForPoint(event.clientY);
-      const card = findBuilderCardByKey(dragKey);
-      endDrag();
-      if (!rail || !card) return;
-
-      const from = state.post.content.indexOf(card);
-      let to = Number(rail.getAttribute("data-bb-index"));
-      if (from === -1) return;
-      // Removing the block first shifts every later slot down by one.
-      if (to > from) to -= 1;
-      if (to === from) return;
-
-      moveItemInList(state.post.content, from, to - from);
-      updateExport();
-      renderCanvas();
-    });
-
-    refs.preview.addEventListener("dragend", endDrag);
     document.addEventListener("keydown", (event) => {
       if (event.key === "Escape") {
-        endDrag();
+        endTileDrag(true);
         closePickers();
         closeFieldPopover();
       }
@@ -8838,6 +9225,10 @@
       const canvasPost = normalizeBlogPost(canvasState.post);
       if (!canvasPost) return;
       renderBlogBuilderCanvas(refs.preview, state.post, canvasPost);
+      if (assignMissingTiles()) {
+        updateExport();
+        renderCanvas();
+      }
     }
 
     function updateDerived() {
