@@ -1,6 +1,6 @@
 # magmalabs.dev
 
-Alex's project website
+Alex's project website. Contains projects, blog, and a cool banner at the top of featured stuff. Go read my blog!
 
 ## Pages
 
